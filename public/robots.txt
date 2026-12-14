@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /upload
+Disallow: /my-submissions
+Disallow: /api/
+Disallow: /auth/

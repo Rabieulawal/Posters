@@ -1,0 +1,24 @@
+# Local development secrets. Copy this file to `.dev.vars` and fill it in.
+# `.dev.vars` is gitignored. Never commit real credentials.
+#
+# Local origin, so the OAuth redirect URI matches local development.
+APP_BASE_URL="http://localhost:3000"
+
+# Hack Club Auth OAuth application (https://auth.hackclub.com/developer/apps/new)
+# Enable developer mode first (https://auth.hackclub.com/identity/edit).
+# Request scopes: openid profile
+# Register http://localhost:3000/auth/callback for local development and
+# https://posters.hackclub.com/auth/callback for production.
+HCA_CLIENT_ID="your_hca_client_id"
+HCA_CLIENT_SECRET="your_hca_client_secret"
+
+# Hack Club CDN API key (https://cdn.hackclub.com/api_keys)
+CDN_API_KEY="your_cdn_api_key"
+
+# Random 32+ byte value. Generate with:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+SESSION_SECRET="change_me_to_a_long_random_value"
+
+# Optional one-time bootstrap: the HCA identity id of the first admin.
+# Remove this secret after the first administrator exists.
+# INITIAL_ADMIN_ID="ident!your_identity_id"
