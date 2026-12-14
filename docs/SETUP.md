@@ -1,7 +1,7 @@
 # Complete setup guide
 
 This guide takes you from a fresh checkout to a working local install and then a
-production deployment at `https://posters.hackclub.com`.
+production deployment at (`https://posters.hackclub.com`.) Hopefully i get the domain
 
 If you only want the short version, read the [README](../README.md). This guide
 is the detailed, click-by-click version.
