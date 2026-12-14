@@ -29,6 +29,7 @@ export async function getSession(ctx: Ctx): Promise<Response> {
         user: {
           identityId: auth.identityId,
           displayName: auth.displayName || "Hack Clubber",
+          email: auth.email,
           initials: initialsFor(auth.displayName),
         },
         isAdmin: auth.isAdmin,

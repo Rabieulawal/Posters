@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { D1Database, Env } from "../worker/types";
-import type { PosterAdmin, SessionInfo, TagWithCount } from "../shared/types";
+import type {
+  AdminListResponse,
+  PosterAdmin,
+  SessionInfo,
+  TagWithCount,
+} from "../shared/types";
 import {
   CDN_ORIGIN,
   MockUpstream,
@@ -113,22 +118,25 @@ describe("public API", () => {
 });
 
 describe("Hack Club Auth", () => {
-  it("signs a Hack Clubber in and stores the identity id", async () => {
+  it("signs a Hack Clubber in and stores the identity id and verified email", async () => {
     const user = await signIn(env, upstream, {
       sub: "ident!alice",
       name: "Alice Hacker",
+      email: "Alice@Example.com",
     });
 
     expect(user.session.authenticated).toBe(true);
     expect(user.session.isAdmin).toBe(false);
     expect(user.session.user?.displayName).toBe("Alice Hacker");
+    expect(user.session.user?.email).toBe("alice@example.com");
     expect(user.csrf.length).toBeGreaterThan(20);
 
     const row = await db
-      .prepare("SELECT display_name FROM users WHERE identity_id = ?")
+      .prepare("SELECT display_name, email FROM users WHERE identity_id = ?")
       .bind("ident!alice")
-      .first<{ display_name: string }>();
+      .first<{ display_name: string; email: string | null }>();
     expect(row?.display_name).toBe("Alice Hacker");
+    expect(row?.email).toBe("alice@example.com");
 
     expect(upstream.lastTokenBody?.get("grant_type")).toBe("authorization_code");
     expect(upstream.lastTokenBody?.get("code")).toBe("test_code");
@@ -141,7 +149,7 @@ describe("Hack Club Auth", () => {
     expect(authorize.origin + authorize.pathname).toBe(
       "https://auth.hackclub.test/oauth/authorize",
     );
-    expect(authorize.searchParams.get("scope")).toBe("openid profile");
+    expect(authorize.searchParams.get("scope")).toBe("openid profile email");
     expect(authorize.searchParams.get("response_type")).toBe("code");
     expect(authorize.searchParams.get("state")).toBe(starts.state);
     expect(authorize.searchParams.get("nonce")).toBe(starts.nonce);
@@ -572,22 +580,40 @@ describe("moderation", () => {
     );
   });
 
-  it("does not let an administrator review their own poster", async () => {
+  it("lets an administrator approve their own poster", async () => {
     const { adminEnv, admin } = await setupAdmin();
     const ownPoster = await submitPoster(adminEnv, admin, "My own poster");
-    await createTag(adminEnv, admin, "Self");
+    const tag = await createTag(adminEnv, admin, "Self");
+
+    const approved = await approve(adminEnv, admin, ownPoster.id, [tag.id]);
+    expect(approved.status).toBe("approved");
+    expect(approved.tags.map((item) => item.id)).toEqual([tag.id]);
+    expect(approved.reviewedBy?.identityId).toBe(admin.session.user?.identityId);
+
+    const detail = await apiRequest(
+      adminEnv,
+      null,
+      "GET",
+      `/api/posters/${ownPoster.id}`,
+    );
+    expect(detail.status).toBe(200);
+  });
+
+  it("lets an administrator reject their own poster", async () => {
+    const { adminEnv, admin } = await setupAdmin();
+    const ownPoster = await submitPoster(adminEnv, admin, "My own poster");
 
     const response = await apiRequest(
       adminEnv,
       admin,
       "POST",
-      `/api/admin/posters/${ownPoster.id}/approve`,
-      { tagIds: [] },
+      `/api/admin/posters/${ownPoster.id}/reject`,
+      { reason: "I want to rework this one." },
     );
-    expect(response.status).toBe(403);
-    expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
-      "cannot_review_own",
-    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { poster: PosterAdmin };
+    expect(body.poster.status).toBe("rejected");
+    expect(body.poster.rejectionReason).toBe("I want to rework this one.");
   });
 
   it("filters by tag and paginates without duplicates", async () => {
@@ -941,6 +967,228 @@ describe("tags and administrators", () => {
 
     const after = await apiRequest(adminEnv, admin, "GET", "/api/admin/admins");
     expect(((await after.json()) as { admins: unknown[] }).admins).toHaveLength(1);
+  });
+
+  it("adds an administrator by verified email", async () => {
+    const { adminEnv, admin } = await setupAdmin();
+    const person = await signIn(adminEnv, upstream, {
+      sub: "ident!emailadmin",
+      name: "Email Admin",
+      email: "Email.Admin@Example.com",
+    });
+    expect(person.session.user?.email).toBe("email.admin@example.com");
+
+    const response = await apiRequest(adminEnv, admin, "POST", "/api/admin/admins", {
+      email: "EMAIL.ADMIN@example.com",
+    });
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as {
+      admin: { identityId: string; email: string | null };
+    };
+    expect(body.admin.identityId).toBe("ident!emailadmin");
+    expect(body.admin.email).toBe("email.admin@example.com");
+
+    const list = await apiRequest(adminEnv, admin, "GET", "/api/admin/admins");
+    const listBody = (await list.json()) as {
+      admins: Array<{ identityId: string; email: string | null }>;
+    };
+    expect(
+      listBody.admins.find((item) => item.identityId === "ident!emailadmin")?.email,
+    ).toBe("email.admin@example.com");
+  });
+
+  it("creates a pending invitation for an email that has not signed in", async () => {
+    const { adminEnv, admin } = await setupAdmin();
+
+    const response = await apiRequest(adminEnv, admin, "POST", "/api/admin/admins", {
+      email: "Invited@Example.com",
+    });
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as {
+      invite: { email: string; addedBy: string | null; createdAt: string };
+    };
+    expect(body.invite.email).toBe("invited@example.com");
+    expect(body.invite.addedBy).toBe("ident!admin");
+
+    const list = await apiRequest(adminEnv, admin, "GET", "/api/admin/admins");
+    const listBody = (await list.json()) as AdminListResponse;
+    expect(listBody.invites).toHaveLength(1);
+    expect(listBody.invites[0].email).toBe("invited@example.com");
+    expect(listBody.admins).toHaveLength(1);
+
+    const duplicate = await apiRequest(adminEnv, admin, "POST", "/api/admin/admins", {
+      email: "invited@example.com",
+    });
+    expect(duplicate.status).toBe(409);
+    expect(((await duplicate.json()) as { error: { code: string } }).error.code).toBe(
+      "admin_invite_exists",
+    );
+
+    const signedIn = await signIn(adminEnv, upstream, {
+      sub: "ident!invited",
+      name: "Invited Person",
+      email: "invited@example.com",
+    });
+    expect(signedIn.session.isAdmin).toBe(true);
+
+    const after = await apiRequest(adminEnv, admin, "GET", "/api/admin/admins");
+    const afterBody = (await after.json()) as AdminListResponse;
+    expect(afterBody.invites).toHaveLength(0);
+    expect(
+      afterBody.admins.find((item) => item.identityId === "ident!invited")?.email,
+    ).toBe("invited@example.com");
+
+    const accepted = await adminEnv.DB.prepare(
+      "SELECT 1 AS present FROM admin_audit_log WHERE action = 'admin.invite.accept'",
+    ).first<{ present: number }>();
+    expect(accepted?.present).toBe(1);
+  });
+
+  it("cancels a pending administrator invitation", async () => {
+    const { adminEnv, admin } = await setupAdmin();
+    await apiRequest(adminEnv, admin, "POST", "/api/admin/admins", {
+      email: "pending@example.com",
+    });
+
+    const cancelled = await apiRequest(
+      adminEnv,
+      admin,
+      "DELETE",
+      `/api/admin/invites/${encodeURIComponent("pending@example.com")}`,
+    );
+    expect(cancelled.status).toBe(200);
+
+    const list = await apiRequest(adminEnv, admin, "GET", "/api/admin/admins");
+    expect(((await list.json()) as AdminListResponse).invites).toHaveLength(0);
+
+    const person = await signIn(adminEnv, upstream, {
+      sub: "ident!pending",
+      name: "Not Promoted",
+      email: "pending@example.com",
+    });
+    expect(person.session.isAdmin).toBe(false);
+
+    const missing = await apiRequest(
+      adminEnv,
+      admin,
+      "DELETE",
+      `/api/admin/invites/${encodeURIComponent("pending@example.com")}`,
+    );
+    expect(missing.status).toBe(404);
+
+    const invalid = await apiRequest(
+      adminEnv,
+      admin,
+      "DELETE",
+      `/api/admin/invites/${encodeURIComponent("not-an-email")}`,
+    );
+    expect(invalid.status).toBe(400);
+    expect(((await invalid.json()) as { error: { code: string } }).error.code).toBe(
+      "invalid_email",
+    );
+  });
+
+  it("refuses invalid emails and ambiguous administrator input", async () => {
+    const { adminEnv, admin } = await setupAdmin();
+
+    const invalid = await apiRequest(adminEnv, admin, "POST", "/api/admin/admins", {
+      email: "not-an-email",
+    });
+    expect(invalid.status).toBe(400);
+    expect(((await invalid.json()) as { error: { code: string } }).error.code).toBe(
+      "invalid_email",
+    );
+
+    const both = await apiRequest(adminEnv, admin, "POST", "/api/admin/admins", {
+      identityId: "ident!someone",
+      email: "someone@example.com",
+    });
+    expect(both.status).toBe(400);
+    expect(((await both.json()) as { error: { code: string } }).error.code).toBe(
+      "invalid_field",
+    );
+
+    const neither = await apiRequest(adminEnv, admin, "POST", "/api/admin/admins", {});
+    expect(neither.status).toBe(400);
+    expect(((await neither.json()) as { error: { code: string } }).error.code).toBe(
+      "invalid_field",
+    );
+  });
+
+  it("does not store or match an unverified email", async () => {
+    const { adminEnv, admin } = await setupAdmin();
+    await signIn(adminEnv, upstream, {
+      sub: "ident!unverified",
+      name: "Unverified Email",
+      email: "unverified@example.com",
+      emailVerified: false,
+    });
+
+    const row = await adminEnv.DB.prepare(
+      "SELECT email FROM users WHERE identity_id = ?",
+    )
+      .bind("ident!unverified")
+      .first<{ email: string | null }>();
+    expect(row?.email).toBeNull();
+
+    // With no stored email, the address becomes a pending invitation instead
+    // of matching the user who signed in with an unverified address.
+    const response = await apiRequest(adminEnv, admin, "POST", "/api/admin/admins", {
+      email: "unverified@example.com",
+    });
+    expect(response.status).toBe(201);
+    expect("invite" in ((await response.json()) as object)).toBe(true);
+
+    const list = await apiRequest(adminEnv, admin, "GET", "/api/admin/admins");
+    expect(((await list.json()) as AdminListResponse).invites).toHaveLength(1);
+
+    const again = await signIn(adminEnv, upstream, {
+      sub: "ident!unverified",
+      name: "Unverified Email",
+      email: "unverified@example.com",
+      emailVerified: false,
+    });
+    expect(again.session.isAdmin).toBe(false);
+  });
+
+  it("bootstraps the first administrator from INITIAL_ADMIN_EMAIL", async () => {
+    const emailEnv = makeEnv(db, { INITIAL_ADMIN_EMAIL: "First.Admin@Example.com" });
+    const admin = await signIn(emailEnv, upstream, {
+      sub: "ident!emailbootstrap",
+      name: "Email Bootstrap",
+      email: "first.admin@example.com",
+    });
+    expect(admin.session.isAdmin).toBe(true);
+
+    const auditRow = await emailEnv.DB.prepare(
+      "SELECT details_json FROM admin_audit_log WHERE action = 'admin.bootstrap'",
+    ).first<{ details_json: string }>();
+    expect(auditRow?.details_json).toContain("INITIAL_ADMIN_EMAIL");
+  });
+
+  it("does not bootstrap an unverified email or replace an existing admin", async () => {
+    const unverifiedEnv = makeEnv(db, { INITIAL_ADMIN_EMAIL: "boot@example.com" });
+    const unverified = await signIn(unverifiedEnv, upstream, {
+      sub: "ident!boot",
+      name: "Unverified Bootstrap",
+      email: "boot@example.com",
+      emailVerified: false,
+    });
+    expect(unverified.session.isAdmin).toBe(false);
+
+    const { adminEnv, admin } = await setupAdmin();
+    const secondEnv = makeEnv(adminEnv.DB, {
+      INITIAL_ADMIN_EMAIL: "second@example.com",
+    });
+    const second = await signIn(secondEnv, upstream, {
+      sub: "ident!second",
+      name: "Second Person",
+      email: "second@example.com",
+    });
+    expect(second.session.isAdmin).toBe(false);
+
+    const list = await apiRequest(adminEnv, admin, "GET", "/api/admin/admins");
+    expect(((await list.json()) as AdminListResponse).admins).toHaveLength(1);
   });
 });
 

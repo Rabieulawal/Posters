@@ -52,6 +52,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+/** Only store an email that HCA has marked as verified. */
+function verifiedEmail(raw: unknown, verified: unknown): string | null {
+  if (typeof raw !== "string" || verified !== true) return null;
+  const email = raw.trim().toLowerCase();
+  if (email.length === 0 || email.length > 254) return null;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
 function requireHttpsUrl(value: unknown, label: string): string {
   if (typeof value !== "string") {
     throw new ApiError(500, "auth_misconfigured", `Hack Club Auth has no ${label}.`);
@@ -267,7 +275,7 @@ export async function startLogin(env: Env, request: Request): Promise<LoginStart
   authorize.searchParams.set("client_id", env.HCA_CLIENT_ID);
   authorize.searchParams.set("redirect_uri", redirectUri(env, request));
   authorize.searchParams.set("response_type", "code");
-  authorize.searchParams.set("scope", "openid profile");
+  authorize.searchParams.set("scope", "openid profile email");
   authorize.searchParams.set("state", state);
   authorize.searchParams.set("nonce", nonce);
 
@@ -354,24 +362,30 @@ export async function finishLogin(
 
   const identityId = claims.sub as string;
   const displayName = cleanDisplayName(claims.name) || cleanDisplayName(claims.nickname);
+  const email = verifiedEmail(claims.email, claims.email_verified);
   const now = new Date().toISOString();
 
   await env.DB.prepare(
-    `INSERT INTO users (identity_id, display_name, created_at, updated_at)
-     VALUES (?, ?, ?, ?)
+    `INSERT INTO users (identity_id, display_name, email, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(identity_id) DO UPDATE SET
        display_name = CASE
          WHEN excluded.display_name = '' THEN users.display_name
          ELSE excluded.display_name
        END,
+       email = COALESCE(excluded.email, users.email),
        updated_at = excluded.updated_at`,
   )
-    .bind(identityId, displayName, now, now)
+    .bind(identityId, displayName, email, now, now)
     .run();
 
   // One-time bootstrap: only while no administrator exists, and only for the
-  // identity in the secret. Safe against repeated or concurrent requests.
-  if (env.INITIAL_ADMIN_ID && env.INITIAL_ADMIN_ID === identityId) {
+  // identity or verified email in the secret. Safe against repeated or
+  // concurrent requests.
+  const bootstrapById = Boolean(env.INITIAL_ADMIN_ID && env.INITIAL_ADMIN_ID === identityId);
+  const bootstrapEmail = env.INITIAL_ADMIN_EMAIL?.trim().toLowerCase() ?? null;
+  const bootstrapByEmail = Boolean(email && bootstrapEmail && email === bootstrapEmail);
+  if (bootstrapById || bootstrapByEmail) {
     const bootstrap = await env.DB.prepare(
       `INSERT OR IGNORE INTO admins (identity_id, added_by, created_at)
        SELECT ?, NULL, ?
@@ -385,8 +399,51 @@ export async function finishLogin(
            (id, actor_user_id, action, target_type, target_id, details_json, created_at)
          VALUES (?, ?, 'admin.bootstrap', 'admin', ?, ?, ?)`,
       )
-        .bind(crypto.randomUUID(), identityId, identityId, JSON.stringify({ via: "INITIAL_ADMIN_ID" }), now)
+        .bind(
+          crypto.randomUUID(),
+          identityId,
+          identityId,
+          JSON.stringify({
+            via: bootstrapByEmail && !bootstrapById ? "INITIAL_ADMIN_EMAIL" : "INITIAL_ADMIN_ID",
+          }),
+          now,
+        )
         .run();
+    }
+  }
+
+  // Accept a pending administrator invitation for this verified email.
+  if (email) {
+    const invite = await env.DB.prepare(
+      "SELECT added_by FROM admin_invites WHERE email = ?",
+    )
+      .bind(email)
+      .first<{ added_by: string | null }>();
+    if (invite) {
+      const accepted = await env.DB.prepare(
+        `INSERT OR IGNORE INTO admins (identity_id, added_by, created_at)
+         VALUES (?, ?, ?)`,
+      )
+        .bind(identityId, invite.added_by, now)
+        .run();
+      await env.DB.prepare("DELETE FROM admin_invites WHERE email = ?")
+        .bind(email)
+        .run();
+      if ((accepted.meta.changes ?? 0) > 0) {
+        await env.DB.prepare(
+          `INSERT INTO admin_audit_log
+             (id, actor_user_id, action, target_type, target_id, details_json, created_at)
+           VALUES (?, ?, 'admin.invite.accept', 'admin', ?, ?, ?)`,
+        )
+          .bind(
+            crypto.randomUUID(),
+            identityId,
+            identityId,
+            JSON.stringify({ email }),
+            now,
+          )
+          .run();
+      }
     }
   }
 

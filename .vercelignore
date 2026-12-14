@@ -1,0 +1,12 @@
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+!.dev.vars.example
+node_modules
+dist
+.wrangler
+.vercel
+coverage
+*.log

@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import initSqlJs, { type Database } from "sql.js";
 import worker from "../worker/index";
@@ -105,10 +105,12 @@ class SqliteD1 implements D1Database {
   }
 }
 
-const schema = readFileSync(
-  path.join(process.cwd(), "migrations", "0001_init.sql"),
-  "utf8",
-);
+const migrationsDir = path.join(process.cwd(), "migrations");
+const schema = readdirSync(migrationsDir)
+  .filter((file) => file.endsWith(".sql"))
+  .sort()
+  .map((file) => readFileSync(path.join(migrationsDir, file), "utf8"))
+  .join("\n");
 
 export async function createTestDatabase(): Promise<D1Database> {
   const SQL = await initSqlJs({
@@ -225,7 +227,7 @@ export class MockUpstream {
         return jsonResponse({
           access_token: "hca_access_token",
           token_type: "Bearer",
-          scope: "openid profile",
+          scope: "openid profile email",
           id_token: signIdToken(this.tokenPayload),
         });
       }
@@ -327,7 +329,7 @@ export interface TestSession {
   session: {
     authenticated: boolean;
     isAdmin: boolean;
-    user: { identityId: string; displayName: string } | null;
+    user: { identityId: string; displayName: string; email: string | null } | null;
     uploadLimitBytes: number;
   };
 }
@@ -441,14 +443,19 @@ export async function completeLogin(
 export async function signIn(
   env: Env,
   upstream: MockUpstream,
-  identity: { sub: string; name: string },
+  identity: { sub: string; name: string; email?: string; emailVerified?: boolean },
   next = "/",
 ): Promise<TestSession> {
   const start = await beginLogin(env, next);
-  const callback = await completeLogin(env, upstream, start, {
+  const payloadOverrides: Record<string, unknown> = {
     sub: identity.sub,
     name: identity.name,
-  });
+  };
+  if (identity.email) {
+    payloadOverrides.email = identity.email;
+    payloadOverrides.email_verified = identity.emailVerified ?? true;
+  }
+  const callback = await completeLogin(env, upstream, start, payloadOverrides);
   if (callback.status !== 302) {
     throw new Error(`Callback did not redirect: ${callback.status}`);
   }

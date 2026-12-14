@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type {
+  AdminListResponse,
   AuditEntry,
   CdnQuota,
   PosterAdmin,
@@ -222,8 +223,6 @@ function ReviewCard({
   tags: TagWithCount[];
   onDone: (message: string) => void;
 }) {
-  const { session } = useSession();
-  const isOwn = poster.creator.identityId === session?.user?.identityId;
   const [selected, setSelected] = useState<string[]>(poster.tags.map((tag) => tag.id));
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
   const [rejecting, setRejecting] = useState(false);
@@ -307,61 +306,53 @@ function ReviewCard({
           </p>
         ) : null}
 
-        {isOwn ? (
-          <p className="notice notice-info">
-            This is your own poster. Another administrator must review it.
-          </p>
-        ) : (
-          <>
-            <TagPicker
-              tags={tags}
-              selected={selected}
-              onToggle={toggle}
-              legend="Tags for this poster (at least one to approve)"
+        <TagPicker
+          tags={tags}
+          selected={selected}
+          onToggle={toggle}
+          legend="Tags for this poster (at least one to approve)"
+        />
+
+        {error ? <ErrorNotice message={error} /> : null}
+
+        <div className="button-row">
+          <button
+            type="button"
+            className="button"
+            onClick={() => void approve()}
+            disabled={busy !== null || selected.length === 0}
+          >
+            {busy === "approve" ? "Approving…" : "Approve"}
+          </button>
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => setRejecting((value) => !value)}
+            disabled={busy !== null}
+          >
+            {rejecting ? "Cancel rejection" : "Reject"}
+          </button>
+        </div>
+
+        {rejecting ? (
+          <form className="reject-form" onSubmit={(event) => void reject(event)}>
+            <label className="field-label" htmlFor={`reason-${poster.id}`}>
+              Reason for rejection
+            </label>
+            <textarea
+              id={`reason-${poster.id}`}
+              className="text-input text-area"
+              rows={3}
+              maxLength={500}
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              placeholder="Explain what needs to change. The submitter will see this."
             />
-
-            {error ? <ErrorNotice message={error} /> : null}
-
-            <div className="button-row">
-              <button
-                type="button"
-                className="button"
-                onClick={() => void approve()}
-                disabled={busy !== null || selected.length === 0}
-              >
-                {busy === "approve" ? "Approving…" : "Approve"}
-              </button>
-              <button
-                type="button"
-                className="button button-secondary"
-                onClick={() => setRejecting((value) => !value)}
-                disabled={busy !== null}
-              >
-                {rejecting ? "Cancel rejection" : "Reject"}
-              </button>
-            </div>
-
-            {rejecting ? (
-              <form className="reject-form" onSubmit={(event) => void reject(event)}>
-                <label className="field-label" htmlFor={`reason-${poster.id}`}>
-                  Reason for rejection
-                </label>
-                <textarea
-                  id={`reason-${poster.id}`}
-                  className="text-input text-area"
-                  rows={3}
-                  maxLength={500}
-                  value={reason}
-                  onChange={(event) => setReason(event.target.value)}
-                  placeholder="Explain what needs to change. The submitter will see this."
-                />
-                <button className="button button-secondary" type="submit" disabled={busy !== null}>
-                  {busy === "reject" ? "Sending…" : "Send rejection"}
-                </button>
-              </form>
-            ) : null}
-          </>
-        )}
+            <button className="button button-secondary" type="submit" disabled={busy !== null}>
+              {busy === "reject" ? "Sending…" : "Send rejection"}
+            </button>
+          </form>
+        ) : null}
       </div>
     </article>
   );
@@ -788,10 +779,9 @@ function TagRow({
 
 function AdminsPanel() {
   const { session, refresh } = useSession();
-  const [admins, setAdmins] = useState<
-    Array<{ identityId: string; displayName: string | null; createdAt: string; isSelf: boolean }>
-  >([]);
-  const [identityId, setIdentityId] = useState("");
+  const [admins, setAdmins] = useState<AdminListResponse["admins"]>([]);
+  const [invites, setInvites] = useState<AdminListResponse["invites"]>([]);
+  const [adminInput, setAdminInput] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -802,6 +792,7 @@ function AdminsPanel() {
     try {
       const response = await api.admin.admins();
       setAdmins(response.admins);
+      setInvites(response.invites);
     } catch {
       setError("Administrators could not load. Please try again.");
     } finally {
@@ -815,13 +806,20 @@ function AdminsPanel() {
 
   async function add(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!identityId.trim()) return;
+    const value = adminInput.trim();
+    if (!value) return;
     setBusy("add");
     setError(null);
     try {
-      await api.admin.addAdmin(identityId.trim());
-      setIdentityId("");
-      setNotice("Administrator added.");
+      const result = await api.admin.addAdmin(
+        value.includes("@") ? { email: value } : { identityId: value },
+      );
+      setAdminInput("");
+      setNotice(
+        "invite" in result
+          ? "Invitation saved. They become an administrator after signing in with that email."
+          : "Administrator added.",
+      );
       await load();
       await refresh();
     } catch (addError) {
@@ -846,6 +844,21 @@ function AdminsPanel() {
     }
   }
 
+  async function cancelInvite(email: string) {
+    const key = `invite:${email}`;
+    setBusy(key);
+    setError(null);
+    try {
+      await api.admin.removeAdminInvite(email);
+      setNotice("Invitation cancelled.");
+      await load();
+    } catch (cancelError) {
+      setError(errorMessage(cancelError, "The invitation could not be cancelled."));
+    } finally {
+      setBusy(null);
+    }
+  }
+
   if (loading) return <PageLoading label="Loading administrators" />;
 
   const isLastAdmin = admins.length <= 1;
@@ -856,25 +869,26 @@ function AdminsPanel() {
         Administrators
       </h2>
       <p className="section-note">
-        Add people by their Hack Club identity id. They can be added before their
-        first sign-in; their name appears after they sign in.
+        Add people by their Hack Club identity id or by their verified email.
+        Email promotions can be made before their first sign-in; the invitation
+        is applied automatically when they sign in.
       </p>
 
       <form className="inline-form" onSubmit={(event) => void add(event)}>
         <label className="visually-hidden" htmlFor="new-admin-id">
-          Hack Club identity id
+          Hack Club identity id or email
         </label>
         <input
           id="new-admin-id"
           className="text-input"
           type="text"
-          value={identityId}
-          maxLength={140}
-          placeholder="ident!abc123"
+          value={adminInput}
+          maxLength={254}
+          placeholder="ident!abc123 or ada@example.com"
           autoComplete="off"
-          onChange={(event) => setIdentityId(event.target.value)}
+          onChange={(event) => setAdminInput(event.target.value)}
         />
-        <button className="button button-small" type="submit" disabled={busy !== null || !identityId.trim()}>
+        <button className="button button-small" type="submit" disabled={busy !== null || !adminInput.trim()}>
           {busy === "add" ? "Adding…" : "Add admin"}
         </button>
       </form>
@@ -909,6 +923,9 @@ function AdminsPanel() {
                 ) : null}
               </span>
               <span className="identity-id">{admin.identityId}</span>
+              {admin.email ? (
+                <span className="submission-meta">{admin.email}</span>
+              ) : null}
               <span className="submission-meta">Added {formatDate(admin.createdAt)}</span>
             </span>
             <button
@@ -922,6 +939,39 @@ function AdminsPanel() {
           </li>
         ))}
       </ul>
+
+      {invites.length > 0 ? (
+        <>
+          <h3 className="subsection-title">Pending invitations</h3>
+          <p className="section-note">
+            These emails become administrators when they sign in with HCA and
+            share a verified email.
+          </p>
+          <ul className="admin-people">
+            {invites.map((invite) => (
+              <li className="admin-person" key={invite.email}>
+                <span className="avatar" aria-hidden="true">
+                  @
+                </span>
+                <span className="admin-person-main">
+                  <span className="admin-person-name">{invite.email}</span>
+                  <span className="submission-meta">
+                    Invited {formatDate(invite.createdAt)}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="button button-small button-quiet"
+                  onClick={() => void cancelInvite(invite.email)}
+                  disabled={busy !== null}
+                >
+                  {busy === `invite:${invite.email}` ? "Cancelling…" : "Cancel invite"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
     </section>
   );
 }
@@ -939,6 +989,9 @@ const ACTION_LABELS: Record<string, string> = {
   "admin.add": "Added an administrator",
   "admin.remove": "Removed an administrator",
   "admin.bootstrap": "Created the first administrator",
+  "admin.invite": "Invited an administrator by email",
+  "admin.invite.accept": "Accepted an administrator invitation",
+  "admin.invite.cancel": "Cancelled an administrator invitation",
 };
 
 function StoragePanel() {

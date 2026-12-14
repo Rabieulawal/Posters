@@ -24,6 +24,7 @@ import {
   listTags,
   rejectPoster,
   removeAdmin,
+  removeAdminInvite,
   renameTag,
   replacePosterTags,
   retryCdnCleanup,
@@ -62,6 +63,7 @@ const routes: RouteDefinition[] = [
   { method: "GET", path: "/api/admin/admins", handler: listAdmins },
   { method: "POST", path: "/api/admin/admins", handler: addAdmin },
   { method: "DELETE", path: "/api/admin/admins/:identityId", handler: removeAdmin },
+  { method: "DELETE", path: "/api/admin/invites/:email", handler: removeAdminInvite },
   { method: "GET", path: "/api/admin/cdn-quota", handler: cdnQuota },
   { method: "GET", path: "/api/admin/audit", handler: auditLog },
 ];

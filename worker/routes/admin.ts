@@ -34,6 +34,15 @@ import type {
 } from "../../shared/types";
 
 const IDENTITY_PATTERN = /^ident![\w-]{1,128}$/;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function normalizeEmail(raw: string): string {
+  const email = raw.trim().toLowerCase();
+  if (email.length > 254 || !EMAIL_PATTERN.test(email)) {
+    throw new ApiError(400, "invalid_email", "Use a valid email address.");
+  }
+  return email;
+}
 
 function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
@@ -80,9 +89,6 @@ export async function approvePoster(ctx: Ctx): Promise<Response> {
   const poster = await findAnyPoster(ctx.env, ctx.params.id);
   if (!poster || poster.deleted_at) {
     throw new ApiError(404, "not_found", "That poster does not exist.");
-  }
-  if (poster.created_by === auth.identityId) {
-    throw new ApiError(403, "cannot_review_own", "You cannot review your own poster.");
   }
 
   const body = await readJson(ctx.request);
@@ -133,9 +139,6 @@ export async function rejectPoster(ctx: Ctx): Promise<Response> {
   const poster = await findAnyPoster(ctx.env, ctx.params.id);
   if (!poster || poster.deleted_at) {
     throw new ApiError(404, "not_found", "That poster does not exist.");
-  }
-  if (poster.created_by === auth.identityId) {
-    throw new ApiError(403, "cannot_review_own", "You cannot review your own poster.");
   }
 
   const body = await readJson(ctx.request);
@@ -429,18 +432,33 @@ export async function deleteTag(ctx: Ctx): Promise<Response> {
 export async function listAdmins(ctx: Ctx): Promise<Response> {
   const auth = await requireAdmin(ctx);
   const result = await ctx.env.DB.prepare(
-    `SELECT a.identity_id, a.created_at, u.display_name
+    `SELECT a.identity_id, a.created_at, u.display_name, u.email
      FROM admins a
      LEFT JOIN users u ON u.identity_id = a.identity_id
      ORDER BY a.created_at ASC`,
-  ).all<{ identity_id: string; created_at: string; display_name: string | null }>();
+  ).all<{
+    identity_id: string;
+    created_at: string;
+    display_name: string | null;
+    email: string | null;
+  }>();
+
+  const invites = await ctx.env.DB.prepare(
+    "SELECT email, added_by, created_at FROM admin_invites ORDER BY created_at ASC",
+  ).all<{ email: string; added_by: string | null; created_at: string }>();
 
   const body: AdminListResponse = {
     admins: result.results.map((row) => ({
       identityId: row.identity_id,
       displayName: row.display_name,
+      email: row.email,
       createdAt: row.created_at,
       isSelf: row.identity_id === auth.identityId,
+    })),
+    invites: invites.results.map((row) => ({
+      email: row.email,
+      addedBy: row.added_by,
+      createdAt: row.created_at,
     })),
   };
   return json(body);
@@ -449,13 +467,77 @@ export async function listAdmins(ctx: Ctx): Promise<Response> {
 export async function addAdmin(ctx: Ctx): Promise<Response> {
   const auth = await guardAdminMutation(ctx);
   const body = await readJson(ctx.request);
-  const identityId = readString(body, "identityId", { min: 1, max: 140, required: true });
-  if (!identityId || !IDENTITY_PATTERN.test(identityId)) {
+  const identityInput = readString(body, "identityId", { max: 140 });
+  const emailInput = readString(body, "email", { max: 254 });
+  if ((identityInput === null) === (emailInput === null)) {
     throw new ApiError(
       400,
-      "invalid_identity",
-      "Use a Hack Club identity id that looks like ident!abc123.",
+      "invalid_field",
+      "Provide either an identity id or an email address.",
     );
+  }
+
+  let identityId: string;
+  let email: string | null = null;
+  if (emailInput !== null) {
+    email = normalizeEmail(emailInput);
+    const user = await ctx.env.DB.prepare(
+      "SELECT identity_id FROM users WHERE email = ?",
+    )
+      .bind(email)
+      .first<{ identity_id: string }>();
+    if (!user) {
+      // The person has not signed in yet, so there is no identity id to key the
+      // administrator row by. Leave an invitation that is consumed on first
+      // verified-email sign-in (see finishLogin in worker/hca.ts).
+      const pending = await ctx.env.DB.prepare(
+        "SELECT 1 AS present FROM admin_invites WHERE email = ?",
+      )
+        .bind(email)
+        .first<{ present: number }>();
+      if (pending) {
+        throw new ApiError(
+          409,
+          "admin_invite_exists",
+          "That email already has a pending administrator invitation.",
+        );
+      }
+
+      const now = new Date().toISOString();
+      await ctx.env.DB.batch([
+        ctx.env.DB.prepare(
+          "INSERT INTO admin_invites (email, added_by, created_at) VALUES (?, ?, ?)",
+        ).bind(email, auth.identityId, now),
+        auditStatement(ctx.env, {
+          actorId: auth.identityId,
+          action: "admin.invite",
+          targetType: "admin_invite",
+          targetId: email,
+          details: { email },
+        }, now),
+      ]);
+
+      return json(
+        {
+          invite: {
+            email,
+            addedBy: auth.identityId,
+            createdAt: now,
+          },
+        },
+        { status: 201 },
+      );
+    }
+    identityId = user.identity_id;
+  } else {
+    identityId = identityInput ?? "";
+    if (!IDENTITY_PATTERN.test(identityId)) {
+      throw new ApiError(
+        400,
+        "invalid_identity",
+        "Use a Hack Club identity id that looks like ident!abc123.",
+      );
+    }
   }
 
   const existing = await ctx.env.DB.prepare(
@@ -466,7 +548,7 @@ export async function addAdmin(ctx: Ctx): Promise<Response> {
   if (existing) throw new ApiError(409, "admin_exists", "That person is already an administrator.");
 
   const now = new Date().toISOString();
-  await ctx.env.DB.batch([
+  const statements = [
     ctx.env.DB.prepare(
       "INSERT INTO admins (identity_id, added_by, created_at) VALUES (?, ?, ?)",
     ).bind(identityId, auth.identityId, now),
@@ -475,20 +557,29 @@ export async function addAdmin(ctx: Ctx): Promise<Response> {
       action: "admin.add",
       targetType: "admin",
       targetId: identityId,
+      details: email ? { via: "email", email } : { via: "identity_id" },
     }, now),
-  ]);
+  ];
+  // If a pending invitation raced with this sign-in, it is now redundant.
+  if (email) {
+    statements.push(
+      ctx.env.DB.prepare("DELETE FROM admin_invites WHERE email = ?").bind(email),
+    );
+  }
+  await ctx.env.DB.batch(statements);
 
   const user = await ctx.env.DB.prepare(
-    "SELECT display_name FROM users WHERE identity_id = ?",
+    "SELECT display_name, email FROM users WHERE identity_id = ?",
   )
     .bind(identityId)
-    .first<{ display_name: string }>();
+    .first<{ display_name: string; email: string | null }>();
 
   return json(
     {
       admin: {
         identityId,
         displayName: user?.display_name || null,
+        email: user?.email ?? email,
         createdAt: now,
         isSelf: identityId === auth.identityId,
       },
@@ -543,6 +634,33 @@ export async function removeAdmin(ctx: Ctx): Promise<Response> {
     targetType: "admin",
     targetId: identityId,
   });
+
+  return json({ ok: true });
+}
+
+export async function removeAdminInvite(ctx: Ctx): Promise<Response> {
+  const auth = await guardAdminMutation(ctx);
+  const email = normalizeEmail(ctx.params.email ?? "");
+
+  const target = await ctx.env.DB.prepare(
+    "SELECT 1 AS present FROM admin_invites WHERE email = ?",
+  )
+    .bind(email)
+    .first<{ present: number }>();
+  if (!target) {
+    throw new ApiError(404, "not_found", "That email has no pending administrator invitation.");
+  }
+
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare("DELETE FROM admin_invites WHERE email = ?").bind(email),
+    auditStatement(ctx.env, {
+      actorId: auth.identityId,
+      action: "admin.invite.cancel",
+      targetType: "admin_invite",
+      targetId: email,
+      details: { email },
+    }),
+  ]);
 
   return json({ ok: true });
 }

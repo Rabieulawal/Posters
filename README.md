@@ -10,16 +10,23 @@ API on the same origin. Metadata lives in Cloudflare D1. Poster files live in
 the Hack Club CDN. There is no R2 bucket and no separate Node.js server.
 
 - Production URL: `https://posters.hackclub.com`
+- Current live preview: `https://poster-five-ecru.vercel.app` — Vercel serves
+  the frontend and proxies `/api` and `/auth` to the Worker.
 - Stack: React + TypeScript + Vite, Cloudflare Workers Static Assets, D1,
   Hack Club Auth (OIDC), Hack Club CDN.
 
 > **New to the project?** The [complete setup guide](docs/SETUP.md) walks
 > through every account, credential, migration and deployment step. This README
 > is the project overview and reference.
+>
+> **Going deeper?** The [documentation index](docs/README.md) links the
+> architecture, API reference, database, security, testing and operations
+> guides.
 
 ## Contents
 
 - [Complete setup guide](docs/SETUP.md)
+- [Documentation index](docs/README.md)
 - [What is included](#what-is-included)
 - [Architecture](#architecture)
 - [Requirements](#requirements)
@@ -52,7 +59,8 @@ the Hack Club CDN. There is no R2 bucket and no separate Node.js server.
 - Admin review queue, approve and reject with a reason, tag assignment.
 - Tag creation, renaming and deletion.
 - Published poster management, soft deletion and CDN cleanup retries.
-- Administrator management with last-admin protection.
+- Administrator management by identity id or verified email, including pending
+  email invitations, with last-admin protection.
 - CDN quota display from `GET /api/v4/me`.
 - Administrative audit log.
 - D1 migrations, automated tests and a deployment configuration.
@@ -140,7 +148,8 @@ secrets for production.
 | `HCA_CLIENT_SECRET` | Secret | Hack Club Auth OAuth client secret |
 | `CDN_API_KEY` | Secret | Hack Club CDN API key |
 | `SESSION_SECRET` | Secret | HMAC key for OAuth state and CSRF tokens |
-| `INITIAL_ADMIN_ID` | Temporary secret | One-time first administrator bootstrap |
+| `INITIAL_ADMIN_ID` | Temporary secret | One-time first administrator bootstrap by identity id |
+| `INITIAL_ADMIN_EMAIL` | Temporary secret | One-time first administrator bootstrap by verified email |
 | `APP_BASE_URL` | Variable | Canonical public origin, used for OAuth and origin checks |
 | `MAX_UPLOAD_BYTES` | Variable | Upload limit in bytes, default `8388608` (8 MiB) |
 | `SESSION_TTL_DAYS` | Variable | Session lifetime, default `30` |
@@ -178,7 +187,7 @@ This is the summary. The click-by-click version is in
 5. Add both redirect URIs exactly:
    - `http://localhost:3000/auth/callback`
    - `https://posters.hackclub.com/auth/callback`
-6. If the form asks for scopes, enter `openid profile`.
+6. If the form asks for scopes, enter `openid profile email`.
 7. Create the app, then copy the client id and client secret.
 
 The redirect URI must exactly equal `APP_BASE_URL + /auth/callback`. Scheme,
@@ -206,10 +215,11 @@ in the `vars` block in `wrangler.jsonc`; the Worker reads it either way.
 
 Restart `npm run dev` after changing `.dev.vars`.
 
-The app requests only `openid profile`. It does not request email, phone,
-birthday, address or Slack data. The HCA identity id (`sub`, for example
-`ident!abc123`) is the primary user key. Names can change; the identity id does
-not.
+The app requests `openid profile email`. It does not request phone, birthday,
+address or Slack data. The HCA identity id (`sub`, for example `ident!abc123`)
+is the primary user key. Names can change; the identity id does not. The
+verified email claim is stored so an administrator can promote a signed-in
+person by email instead of typing their identity id.
 
 The sign-in flow:
 
@@ -246,7 +256,9 @@ npx wrangler d1 execute DB --local --command \
 ```
 
 For production use `--remote` instead of `--local`. You need this value for
-`INITIAL_ADMIN_ID`.
+`INITIAL_ADMIN_ID`. After bootstrap, the Admins tab also accepts a person's
+verified email, provided they have signed in at least once so the email is
+stored.
 
 ### Sessions and CSRF
 
@@ -323,10 +335,12 @@ npm run db:migrate:remote   # production
 
 Tables:
 
-- `users`: HCA identity id, display name, timestamps.
+- `users`: HCA identity id, display name, verified email, timestamps.
 - `sessions`: hashed session id, identity, hashed CSRF token, expiry.
 - `admins`: administrator identity ids. No foreign key to `users`, so a person
   can be promoted before their first sign-in.
+- `admin_invites`: pending administrator invitations keyed by verified email.
+  Consumed automatically on the first sign-in with that verified email.
 - `posters`: metadata, CDN id and URL, status, review fields, soft deletion and
   CDN cleanup status.
 - `tags`: name and unique slug.
@@ -373,6 +387,34 @@ bootstrap.
 
 For local development, put `INITIAL_ADMIN_ID` in `.dev.vars` and sign in with
 that identity.
+
+### Bootstrap by email instead
+
+If you would rather not look up an identity id, use the verified email on your
+Hack Club account. The email must be verified by HCA, and this only works while
+the `admins` table is empty.
+
+```bash
+npx wrangler secret put INITIAL_ADMIN_EMAIL
+# enter: you@example.com
+```
+
+Sign out and sign in again, then remove the secret. The sign-in still has to
+happen: the Worker cannot create an administrator for an email it has never seen
+unless the email is also left as a pending invitation through the Admins tab.
+`INITIAL_ADMIN_EMAIL` is the email equivalent of `INITIAL_ADMIN_ID`; either or
+both may be set.
+
+### Adding people by email later
+
+Once at least one administrator exists, the Admins tab accepts either an
+identity id or a verified email:
+
+- If the email belongs to someone who has signed in, they are promoted
+  immediately.
+- If not, the app stores a pending invitation. The person becomes an
+  administrator the next time they sign in and HCA returns that verified email.
+- Pending invitations are listed in the Admins tab and can be cancelled there.
 
 Alternative: insert the first administrator directly. Use this only if you
 prefer not to use the secret.
@@ -430,8 +472,8 @@ step.
    deploy to `workers.dev` instead, skip this step.
 
 7. Sign in once at the origin in `APP_BASE_URL` and create the first
-   administrator with `INITIAL_ADMIN_ID`, as described in
-   [First administrator](#first-administrator). Remove the secret afterwards.
+   administrator with `INITIAL_ADMIN_ID` or `INITIAL_ADMIN_EMAIL`, as described
+   in [First administrator](#first-administrator). Remove the secret afterwards.
 
 8. Verify:
    - `https://posters.hackclub.com/api/posters` returns JSON.
@@ -501,15 +543,20 @@ Upload fields: `file`, `title` (required, up to 120 characters), `description`
 | `PATCH` | `/api/admin/tags/:id` | Rename a tag, with `{ "name": "..." }` |
 | `DELETE` | `/api/admin/tags/:id` | Delete a tag; poster rows stay. Refused if it is an approved poster's only tag |
 | `GET` | `/api/admin/admins` | List administrators |
-| `POST` | `/api/admin/admins` | Add an administrator, with `{ "identityId": "ident!..." }` |
+| `POST` | `/api/admin/admins` | Add by `{ "identityId": "ident!..." }` or invite by `{ "email": "..." }` |
 | `DELETE` | `/api/admin/admins/:identityId` | Remove an administrator |
+| `DELETE` | `/api/admin/invites/:email` | Cancel a pending email invitation |
 | `GET` | `/api/admin/cdn-quota` | CDN account quota |
 | `GET` | `/api/admin/audit?limit=30` | Recent audit entries |
 
-An administrator cannot approve or reject their own poster. An approved poster
-must have at least one tag. A tag that is the only tag on an approved poster
-cannot be deleted until those posters are assigned another tag; deleting any
-other tag removes its links but keeps the posters.
+An approved poster must have at least one tag. A tag that is the only tag on an
+approved poster cannot be deleted until those posters are assigned another tag;
+deleting any other tag removes its links but keeps the posters.
+
+An email entered in the administrator form is resolved through stored verified
+emails. If the person has signed in, they are promoted immediately. If not, the
+email is saved as a pending invitation and applied on their first sign-in. The
+lookup uses HCA's verified `email` claim; unverified emails are ignored.
 
 ## Security notes
 
@@ -585,10 +632,11 @@ mocked Hack Club Auth and CDN upstreams. It covers:
 - Sign-in, state checks, audience checks, session expiry and logout.
 - Upload authentication, real image bytes, size limits, CSRF and origin checks.
 - Pending visibility, own-submission access and public exclusion.
-- Admin bootstrap, approval, rejection, self-review blocking and tag rules.
+- Admin bootstrap, approval, rejection, reviewing own posters and tag rules.
 - Tag filtering, pagination, downloads and deletion.
 - Failed CDN cleanup and retry.
-- Tag CRUD, admin management and last-admin protection.
+- Tag CRUD, admin management by identity id or verified email, pending
+  invitations, and last-admin protection.
 - CDN quota failures and unexpected CDN URLs.
 - Image signature and dimension parsing, filename sanitization, slugs, cursors
   and JWT claim checks.

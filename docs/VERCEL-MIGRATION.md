@@ -1,13 +1,15 @@
 # Moving Hack Club Posters to Vercel
 
-**Status:** assessment and plan only. No application code has been changed.
+**Status:** a working hybrid deployment now exists. Vercel serves the frontend
+and proxies `/api/*` and `/auth/*` to the Cloudflare Worker; D1 remains the
+database. The Vercel-native migration described below has **not** been done.
 
-**Short recommendation:** do not migrate yet. The app is not a static site with a
-few API routes; it is a Cloudflare Worker with a D1 database, a Workers assets
-binding, and a request/response model that is pleasant on Workers but needs an
-adapter on Vercel. A migration is feasible, but it is a small re-platforming
-project, not a `vercel.json` change. If Vercel is required, the plan below is the
-smallest path that keeps the product working.
+**Short recommendation:** the hybrid is a stopgap, not the target architecture.
+The app is not a static site with a few API routes; it is a Cloudflare Worker with
+a D1 database, a Workers assets binding, and a request/response model that is
+pleasant on Workers but needs an adapter on Vercel. A full migration is a small
+re-platforming project, not a `vercel.json` change. The plan below is the
+smallest path that keeps the product working without Cloudflare.
 
 ---
 
@@ -18,10 +20,18 @@ smallest path that keeps the product working.
 | Vercel CLI | Installed globally, version **69.1.0** |
 | Vercel login | Verified — `vercel whoami` reports `littlesciencefun-6541` |
 | Vercel team | `rabie-hammads-projects` (Hobby plan) |
-| Local Vercel link | None — this workspace is not linked to a Vercel project |
-| Existing Vercel project | `poster`, connected to GitHub `Rabieulawal/Posters`. Its latest production deployment reports Ready, but its production URL returns 404 and is protected by Vercel Authentication. It was not created, linked, modified or redeployed by this plan. |
+| Local Vercel link | Linked to `poster` (`.vercel/project.json`) |
+| Vercel project | `poster`, connected to GitHub `Rabieulawal/Posters` and deployed from this workspace with `vercel deploy --prod` |
+| Public site | `https://poster-five-ecru.vercel.app` — Vite SPA plus rewrites for `/api/*` and `/auth/*` |
+| Worker API | `https://posters.hackclub-posters.workers.dev` |
+| D1 | `posters-db` migrated remotely; the gallery is currently empty |
+| HCA | The authorize page accepts the Vercel callback and displays the app; a full sign-in was not completed |
 | Vercel plugin | Not installed — this agent (Freebuff) is not one of the detected clients; a dry run offered OpenCode and VS Code only |
 | Vercel MCP | Not connected — Freebuff has no MCP configuration surface available to this workspace |
+
+The hybrid depends on both platforms: Vercel serves `dist/client` and proxies
+API/auth traffic to the Worker, while the Worker owns D1, sessions and CDN
+access. If the Worker is down, the Vercel site loads but its API calls fail.
 
 Do not paste a Vercel token or any other secret into chat. The CLI session is
 stored by Vercel outside this repository; no credentials are in the workspace.
@@ -149,14 +159,14 @@ to `timestamptz` in the same migration unless the comparison code is audited.
 
 ### 4.4 Tests
 
-`test/helpers.ts` implements a fake D1 over `sql.js` and loads
-`migrations/0001_init.sql`. That harness cannot validate Postgres SQL. A
-migration needs either:
+`test/helpers.ts` implements a fake D1 over `sql.js` and loads every SQL file in
+`migrations/`. That harness cannot validate Postgres SQL. A migration needs
+either:
 
 - **PGlite** (Postgres compiled to WASM) for fast, local integration tests; or
 - a disposable Postgres database (Neon branch or local container) in CI.
 
-Until the Postgres suite exists, the current 35 tests only prove the Cloudflare
+Until the Postgres suite exists, the current tests only prove the Cloudflare
 path still works.
 
 ### 4.5 Headers and CSP
@@ -294,7 +304,7 @@ copy states the real limit.
 - Set `APP_BASE_URL` per Vercel environment. It must be the exact public origin.
 - Set secrets in Vercel Project Settings → Environment Variables:
   `HCA_CLIENT_ID`, `HCA_CLIENT_SECRET`, `CDN_API_KEY`, `SESSION_SECRET`,
-  and temporarily `INITIAL_ADMIN_ID`.
+  and temporarily `INITIAL_ADMIN_ID` or `INITIAL_ADMIN_EMAIL`.
 - Keep `__Host-` cookies. Vercel serves HTTPS, so the secure branch is used.
 - Verify sign-in, callback, session, CSRF mutation, logout, admin bootstrap and
   last-admin protection on the real Vercel origin.

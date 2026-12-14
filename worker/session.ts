@@ -17,6 +17,7 @@ const DEV_SESSION_COOKIE = "posters_session";
 export interface AuthContext {
   identityId: string;
   displayName: string;
+  email: string | null;
   csrfToken: string;
   isAdmin: boolean;
   expiresAt: string;
@@ -106,7 +107,7 @@ export async function getAuth(env: Env, request: Request): Promise<AuthContext |
 
   const idHash = await sha256Hex(token);
   const row = await env.DB.prepare(
-    `SELECT s.identity_id, s.csrf_token_hash, s.expires_at, u.display_name,
+    `SELECT s.identity_id, s.csrf_token_hash, s.expires_at, u.display_name, u.email,
             EXISTS(SELECT 1 FROM admins a WHERE a.identity_id = s.identity_id) AS is_admin
      FROM sessions s
      JOIN users u ON u.identity_id = s.identity_id
@@ -118,6 +119,7 @@ export async function getAuth(env: Env, request: Request): Promise<AuthContext |
       csrf_token_hash: string;
       expires_at: string;
       display_name: string;
+      email: string | null;
       is_admin: number;
     }>();
 
@@ -130,6 +132,7 @@ export async function getAuth(env: Env, request: Request): Promise<AuthContext |
   return {
     identityId: row.identity_id,
     displayName: row.display_name,
+    email: row.email,
     csrfToken,
     isAdmin: row.is_admin === 1,
     expiresAt: row.expires_at,

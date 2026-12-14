@@ -86,14 +86,19 @@ It verifies the ID token signature against the `jwks_uri` in that document and
 checks the issuer, audience, expiry, issue time and the nonce when HCA returns
 one.
 
-The app requests only:
+The app requests:
 
 ```text
-openid profile
+openid profile email
 ```
 
 `openid` gives the stable `sub` value (`ident!abc123`). `profile` gives the
-display name. The email, phone, birthday and address scopes are not requested.
+display name. `email` gives the verified email address, which is stored so
+administrators can add people by email. Phone, birthday, address and Slack
+scopes are not requested.
+
+People who signed in before the email scope was added have no stored email until
+their next sign-in. Email-based administrator lookup works after that.
 
 The access token is not stored. The application creates its own opaque session,
 stores only the SHA-256 hash in D1, and sends the original token in a cookie.
@@ -197,7 +202,7 @@ Use these values:
 | Description | A community archive of posters from Hack Club programs and events. |
 | Redirect URI (local) | `http://localhost:3000/auth/callback` |
 | Redirect URI (production) | `https://posters.hackclub.com/auth/callback` |
-| Scopes | `openid profile` |
+| Scopes | `openid profile email` |
 | Trust level | Default (`community_untrusted`) is fine for development |
 
 The redirect URIs must match **exactly**, including the scheme, host, port and
@@ -248,7 +253,8 @@ error code in the terminal running `npm run dev`. Common causes are covered in
 ### 2.5 Find your Hack Club identity id
 
 The stable user key is the OIDC `sub` claim, for example `ident!abc123`. The app
-does not use email addresses as the primary key.
+does not use email addresses as the primary key, though administrators can use a
+stored verified email as a shortcut when adding another administrator.
 
 After you have signed in once, the `users` row exists. Find your id locally:
 
@@ -261,7 +267,9 @@ Alternatively, open DevTools on the signed-in page, look at the
 `GET /api/session` response, and read `user.identityId`.
 
 This id is what you put in `INITIAL_ADMIN_ID` below. It is a public identifier,
-not a secret, but do not publish it unnecessarily.
+not a secret, but do not publish it unnecessarily. The email equivalent,
+`INITIAL_ADMIN_EMAIL`, is described in
+[Part 6](#part-6--create-the-first-administrator).
 
 ### 2.6 If you need to change the OAuth app later
 
@@ -413,7 +421,7 @@ npx wrangler d1 execute DB --local --command \
 Expected tables include `users`, `sessions`, `admins`, `posters`, `tags`,
 `poster_tags` and `admin_audit_log`.
 
-The schema is in [`migrations/0001_init.sql`](../migrations/0001_init.sql).
+The schema is in the SQL files in [`migrations/`](../migrations).
 
 ---
 
@@ -433,6 +441,7 @@ SESSION_SECRET="a_long_random_value"
 
 # Optional until you are ready to bootstrap the first administrator:
 # INITIAL_ADMIN_ID="ident!your_identity_id"
+# INITIAL_ADMIN_EMAIL="you@example.com"
 ```
 
 The remaining limits are in `wrangler.jsonc`:
@@ -455,13 +464,22 @@ The remaining limits are in `wrangler.jsonc`:
 Administrators can add other administrators, but someone has to be first. The
 app uses a one-time bootstrap secret.
 
-### 6.1 Add `INITIAL_ADMIN_ID` locally
+### 6.1 Add a bootstrap value locally
 
-Use the `identity_id` you found in Part 2.5:
+Use either the `identity_id` you found in Part 2.5:
 
 ```dotenv
 INITIAL_ADMIN_ID="ident!your_identity_id"
 ```
+
+or the verified email on your Hack Club account:
+
+```dotenv
+INITIAL_ADMIN_EMAIL="you@example.com"
+```
+
+Either one works, and setting both is harmless. The identity id avoids relying
+on the email claim; the email avoids looking up the id.
 
 Restart `npm run dev`.
 
@@ -470,11 +488,13 @@ Restart `npm run dev`.
 The bootstrap runs during the OAuth callback, after the user row is created. It
 only inserts an admin when:
 
-- `INITIAL_ADMIN_ID` equals the signed-in identity id, **and**
+- the signed-in identity id equals `INITIAL_ADMIN_ID`, **or** the stored
+  verified email equals `INITIAL_ADMIN_EMAIL`; **and**
 - the `admins` table is empty.
 
 The SQL is a single `INSERT OR IGNORE ... SELECT ... WHERE NOT EXISTS`, so
-repeated and concurrent requests are safe.
+repeated and concurrent requests are safe. An unverified email cannot trigger
+the email bootstrap.
 
 If you were already signed in before adding the secret, sign out and sign in
 again, or the callback will not run.
@@ -486,7 +506,12 @@ queue, published posters, tags, administrators and storage.
 
 ### 6.4 Remove the bootstrap value
 
-Remove the `INITIAL_ADMIN_ID` line from `.dev.vars` and restart the dev server.
+Remove the `INITIAL_ADMIN_ID` and/or `INITIAL_ADMIN_EMAIL` line from `.dev.vars`
+and restart the dev server.
+
+Once you are in, the Administrators tab accepts an identity id or a verified
+email. Emails that have not signed in yet become pending invitations and are
+applied on their first sign-in; they can be cancelled in the same tab.
 
 If you ever need to repair a local admin list, the manual alternative is:
 
@@ -625,29 +650,36 @@ Cloudflare account without permission.
 ### 7.6 Create the production first administrator
 
 Sign in to the production app once, at the origin in `APP_BASE_URL`, so the
-`users` row exists. Then find your identity id:
+`users` row exists. Then either find your identity id:
 
 ```bash
 npx wrangler d1 execute DB --remote --command \
-  "SELECT identity_id, display_name FROM users ORDER BY created_at;"
+  "SELECT identity_id, display_name, email FROM users ORDER BY created_at;"
 ```
 
-Set the bootstrap secret:
+and set the matching bootstrap secret:
 
 ```bash
 npx wrangler secret put INITIAL_ADMIN_ID
 ```
 
-Enter the exact `ident!...` value. Sign out and sign in again, then open
-`/admin`. Remove the bootstrap secret when it works:
+or set the verified email directly:
+
+```bash
+npx wrangler secret put INITIAL_ADMIN_EMAIL
+```
+
+Sign out and sign in again, then open `/admin`. Remove the bootstrap secret when
+it works:
 
 ```bash
 npx wrangler secret delete INITIAL_ADMIN_ID
+npx wrangler secret delete INITIAL_ADMIN_EMAIL
 ```
 
-The bootstrap only creates an administrator when the `admins` table is empty. If
-someone else is already an administrator, use the Admin tab to add people
-instead.
+The bootstrap only creates an administrator when the `admins` table is empty and
+the email path requires a verified email. If someone else is already an
+administrator, use the Admin tab to add people instead.
 
 ### 7.7 Verify production
 

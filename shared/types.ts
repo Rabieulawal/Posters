@@ -53,7 +53,7 @@ export interface PosterAdmin extends PosterSummary {
 export interface SessionInfo {
   authenticated: boolean;
   csrfToken: string | null;
-  user: (CreatorSummary & { initials: string }) | null;
+  user: (CreatorSummary & { email: string | null; initials: string }) | null;
   isAdmin: boolean;
   expiresAt: string | null;
   uploadLimitBytes: number;
@@ -80,13 +80,21 @@ export interface AdminPosterListResponse {
   posters: PosterAdmin[];
 }
 
+export interface AdminInviteSummary {
+  email: string;
+  addedBy: string | null;
+  createdAt: string;
+}
+
 export interface AdminListResponse {
   admins: Array<{
     identityId: string;
     displayName: string | null;
+    email: string | null;
     createdAt: string;
     isSelf: boolean;
   }>;
+  invites: AdminInviteSummary[];
 }
 
 export interface CdnQuota {

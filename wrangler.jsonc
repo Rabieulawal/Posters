@@ -19,14 +19,8 @@
 		{
 			"binding": "DB",
 			"database_name": "posters-db",
-			// Replace with the database_id printed by `npm run db:create`.
-			"database_id": "00000000-0000-0000-0000-000000000000",
+			"database_id": "209d59b2-6b7f-4fa4-8f44-44f4077578ab",
 			"migrations_dir": "migrations"
-		},
-		{
-			"binding": "posters_db",
-			"database_name": "posters-db",
-			"database_id": "209d59b2-6b7f-4fa4-8f44-44f4077578ab"
 		}
 	],
 	// Uncomment after the Hack Club domain owner authorizes the subdomain and
@@ -34,7 +28,7 @@
 	// "routes": [{ "pattern": "posters.hackclub.com", "custom_domain": true }],
 	"vars": {
 		// Production origin. Local development overrides this in .dev.vars.
-		"APP_BASE_URL": "https://posters.hackclub.com",
+		"APP_BASE_URL": "https://poster-five-ecru.vercel.app",
 		"MAX_UPLOAD_BYTES": "8388608",
 		"SESSION_TTL_DAYS": "30",
 		"MAX_UPLOADS_PER_HOUR": "10",

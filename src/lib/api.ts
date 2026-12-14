@@ -163,14 +163,22 @@ export const api = {
 
     admins: () => request<AdminListResponse>("/api/admin/admins"),
 
-    addAdmin: (identityId: string) =>
-      request<{ admin: AdminListResponse["admins"][number] }>("/api/admin/admins", {
+    addAdmin: (input: { identityId?: string; email?: string }) =>
+      request<
+        | { admin: AdminListResponse["admins"][number] }
+        | { invite: AdminListResponse["invites"][number] }
+      >("/api/admin/admins", {
         method: "POST",
-        body: JSON.stringify({ identityId }),
+        body: JSON.stringify(input),
       }),
 
     removeAdmin: (identityId: string) =>
       request<{ ok: boolean }>(`/api/admin/admins/${encodeURIComponent(identityId)}`, {
+        method: "DELETE",
+      }),
+
+    removeAdminInvite: (email: string) =>
+      request<{ ok: boolean }>(`/api/admin/invites/${encodeURIComponent(email)}`, {
         method: "DELETE",
       }),
 

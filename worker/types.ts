@@ -49,11 +49,13 @@ export interface Env {
   CDN_API_KEY?: string;
   SESSION_SECRET?: string;
   INITIAL_ADMIN_ID?: string;
+  INITIAL_ADMIN_EMAIL?: string;
 }
 
 export interface UserRow {
   identity_id: string;
   display_name: string;
+  email: string | null;
   created_at: string;
   updated_at: string;
 }
